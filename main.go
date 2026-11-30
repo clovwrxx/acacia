@@ -10,14 +10,14 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-const usageText = `acacia 0.3.0 — минималистичный TUI-плеер текстов песен
+const usageText = `acacia 0.4.0 — минималистичный TUI-плеер текстов песен
 
 ИСПОЛЬЗОВАНИЕ:
   acacia [команда] [флаги]
 
 КОМАНДЫ:
-  commands, help         Показать этот список
-  version                Показать версию
+  commands, help         Список команд
+  version                Версия
 
 ФЛАГИ:
   --font "Name"          (требует --window) шрифт для нового окна
@@ -25,9 +25,9 @@ const usageText = `acacia 0.3.0 — минималистичный TUI-плее�
   --window               Перезапустить в новом окне kitty
   --offset N             Смещение текста в мс
   --clear-cache          Удалить кэш текстов и выйти
-  --run                  Внутренний флаг
+  --run                  Внутренний
   --config               Показать путь к config.toml
-  --version              Показать версию
+  --version              Версия
 
 КЛАВИШИ В TUI:
   q, Ctrl+C              Выход
@@ -46,7 +46,7 @@ const usageText = `acacia 0.3.0 — минималистичный TUI-плее�
   text_color  = "#ffffff"
 `
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func main() {
 	if len(os.Args) > 1 {

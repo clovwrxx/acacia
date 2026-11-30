@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -28,13 +29,15 @@ type Word struct {
 	Time int64
 }
 
-// Line — основная строка + независимый бэк-вокал
 type Line struct {
 	Start     int64
-	Words     []Word // основной текст
-	BackWords []Word // бэк-вокал (в скобках)
-	Text      string // основной текст целиком
-	BackText  string // бэк-вокал целиком
+	Words     []Word
+	BackWords []Word
+	Text      string
+	BackText  string
+	// BackLastEnd — время последнего слова бэк-вокала (мс).
+	// Используется в TUI, чтобы дать бэку независимое время жизни.
+	BackLastEnd int64
 }
 
 type Lyrics struct {
@@ -48,20 +51,20 @@ var cacheDir = func() string {
 	return filepath.Join(home, ".cache", "acacia")
 }()
 
-// строка: один или несколько [mm:ss.xx] подряд, затем текст
 var multiLineRegex = regexp.MustCompile(`^((?:\[\d{2}:\d{2}\.\d{2,3}\])+)(.*)$`)
 var singleTsRegex = regexp.MustCompile(`\[(\d{2}):(\d{2})\.(\d{2,3})\]`)
 var wordRegex = regexp.MustCompile(`<(\d{2}):(\d{2})\.(\d{2,3})>([^<]*)`)
 var parenRegex = regexp.MustCompile(`\([^)]*\)`)
 
 func cleanTrackName(title string) string {
-	reParen := regexp.MustCompile(`\s*\([^)]*\)`)
-	title = reParen.ReplaceAllString(title, "")
-	reBracket := regexp.MustCompile(`\s*\[[^\]]*\]`)
-	title = reBracket.ReplaceAllString(title, "")
-	reDash := regexp.MustCompile(`\s+-\s+.*$`)
-	title = reDash.ReplaceAllString(title, "")
+	title = regexp.MustCompile(`\s*\([^)]*\)`).ReplaceAllString(title, "")
+	title = regexp.MustCompile(`\s*\[[^\]]*\]`).ReplaceAllString(title, "")
+	title = regexp.MustCompile(`\s+-\s+.*$`).ReplaceAllString(title, "")
 	return strings.TrimSpace(title)
+}
+
+func hasWordTags(s string) bool {
+	return wordRegex.MatchString(s)
 }
 
 func fetchLyrics(artist, title string) (*Lyrics, error) {
@@ -73,7 +76,6 @@ func fetchLyrics(artist, title string) (*Lyrics, error) {
 		}
 	}
 
-	// точный /api/get
 	u := fmt.Sprintf("https://lrclib.net/api/get?artist_name=%s&track_name=%s",
 		url.QueryEscape(artist), url.QueryEscape(title))
 	resp, err := http.Get(u)
@@ -90,7 +92,6 @@ func fetchLyrics(artist, title string) (*Lyrics, error) {
 		}
 	}
 
-	// фоллбэк: /api/search с очищенным названием
 	cleanTitle := cleanTrackName(title)
 	if cleanTitle == "" {
 		cleanTitle = title
@@ -109,18 +110,30 @@ func fetchLyrics(artist, title string) (*Lyrics, error) {
 	if err := json.NewDecoder(sresp.Body).Decode(&results); err != nil {
 		return nil, fmt.Errorf("search decode: %w", err)
 	}
+
+	// Приоритет: первый результат с пословными тегами, иначе — первый синхронизированный.
+	var best string
 	for _, r := range results {
 		if r.SyncedLyrics == "" {
 			continue
 		}
-		ly, err := parseLRC(r.SyncedLyrics)
-		if err != nil {
-			continue
+		if hasWordTags(r.SyncedLyrics) {
+			best = r.SyncedLyrics
+			break
 		}
-		saveCache(cacheFile, ly)
-		return ly, nil
+		if best == "" {
+			best = r.SyncedLyrics
+		}
 	}
-	return nil, fmt.Errorf("no synced lyrics for %q / %q", artist, title)
+	if best == "" {
+		return nil, fmt.Errorf("no synced lyrics for %q / %q", artist, title)
+	}
+	ly, err := parseLRC(best)
+	if err != nil {
+		return nil, err
+	}
+	saveCache(cacheFile, ly)
+	return ly, nil
 }
 
 func saveCache(path string, ly *Lyrics) {
@@ -130,8 +143,7 @@ func saveCache(path string, ly *Lyrics) {
 }
 
 func sanitizeFilename(s string) string {
-	re := regexp.MustCompile(`[^\w\-_. ]`)
-	return re.ReplaceAllString(s, "_")
+	return regexp.MustCompile(`[^\w\-_. ]`).ReplaceAllString(s, "_")
 }
 
 func parseSingleTs(parts []string) int64 {
@@ -148,22 +160,6 @@ func parseSingleTs(parts []string) int64 {
 	return min*60*1000 + sec*1000 + ms
 }
 
-func parseWordTs(parts []string) int64 {
-	min, _ := strconv.ParseInt(parts[1], 10, 64)
-	sec, _ := strconv.ParseInt(parts[2], 10, 64)
-	msStr := parts[3]
-	var ms int64
-	if len(msStr) == 2 {
-		ms, _ = strconv.ParseInt(msStr, 10, 64)
-		ms *= 10
-	} else {
-		ms, _ = strconv.ParseInt(msStr, 10, 64)
-	}
-	return min*60*1000 + sec*1000 + ms
-}
-
-// splitBacking вытаскивает (...)-фрагменты из строки.
-// Возвращает: main (без скобок), back (содержимое скобок через пробел), hasBack.
 func splitBacking(s string) (string, string, bool) {
 	var backs []string
 	main := parenRegex.ReplaceAllStringFunc(s, func(m string) string {
@@ -173,73 +169,114 @@ func splitBacking(s string) (string, string, bool) {
 		}
 		return ""
 	})
-	main = strings.TrimSpace(main)
-	// схлопываем двойные пробелы
 	main = strings.Join(strings.Fields(main), " ")
 	back := strings.Join(backs, " ")
 	return main, back, back != ""
 }
 
-// runeLen — длина слова для расчёта тайминга, кириллица считается посимвольно
-func runeLen(s string) int {
-	n := utf8.RuneCountInString(s)
+// syllableCount — грубая оценка количества слогов: гласные латиницы и кириллицы.
+func syllableCount(s string) int {
+	n := 0
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			lr := unicode.ToLower(r)
+			switch lr {
+			case 'a', 'e', 'i', 'o', 'u', 'y',
+				'а', 'е', 'ё', 'и', 'о', 'у', 'ы', 'э', 'ю', 'я':
+				n++
+			}
+		}
+	}
 	if n == 0 {
-		return 1
+		// слово без гласных (напр. "ммм") — считаем как 1 слог
+		n = utf8.RuneCountInString(s)
+		if n == 0 {
+			n = 1
+		}
 	}
 	return n
 }
 
-// distributeWords — равномерно распределяет слова между start и end (end — maxEnd).
-// Первое слово появляется строго в start.
-func distributeWords(text string, start, end int64, msPerWord int64) []Word {
+// endsWithPause — если слово заканчивается на пунктуацию, добавляем микропаузу.
+func endsWithPause(w string) bool {
+	w = strings.TrimSpace(w)
+	if w == "" {
+		return false
+	}
+	last, _ := utf8.DecodeLastRuneInString(w)
+	switch last {
+	case ',', '.', '—', '–', '-', '!', '?', ';', ':':
+		return true
+	}
+	return false
+}
+
+const breatheMs = 180
+
+// distributeWords распределяет слова между start и maxEnd.
+// Использует слоги + микропаузы после пунктуации.
+func distributeWords(text string, start, maxEnd int64, msPerSyllable int64) []Word {
 	wordList := strings.Fields(text)
 	if len(wordList) == 0 {
 		return nil
 	}
-	if end <= start {
-		end = start + 1
+	if maxEnd <= start {
+		maxEnd = start + 1
 	}
-	realDuration := end - start
+	realDuration := maxEnd - start
 
-	speakDuration := msPerWord * int64(len(wordList))
+	// «вес» каждого слова в мс: слоги * msPerSyllable + возможная пауза
+	weights := make([]int64, len(wordList))
+	var total int64
+	for i, w := range wordList {
+		wt := int64(syllableCount(w)) * msPerSyllable
+		if endsWithPause(w) {
+			wt += breatheMs
+		}
+		weights[i] = wt
+		total += wt
+	}
+	if total <= 0 {
+		total = 1
+	}
+
+	// Ограничиваем общую длительность произнесения до реального окна
+	speakDuration := total
 	if speakDuration > realDuration {
+		// масштабируем пропорционально
+		for i := range weights {
+			weights[i] = weights[i] * realDuration / total
+			if weights[i] < 1 {
+				weights[i] = 1
+			}
+		}
 		speakDuration = realDuration
 	}
 	if speakDuration < 120 {
 		speakDuration = 120
 	}
 
-	totalChars := 0
-	for _, w := range wordList {
-		totalChars += runeLen(w)
-	}
-	if totalChars == 0 {
-		totalChars = 1
-	}
-
 	words := make([]Word, 0, len(wordList))
-	words = append(words, Word{Text: wordList[0], Time: start})
-	elapsed := runeLen(wordList[0])
-	for _, w := range wordList[1:] {
-		elapsed += runeLen(w)
-		t := start + int64(float64(speakDuration)*float64(elapsed)/float64(totalChars))
-		if t > end {
-			t = end
+	cursor := start
+	words = append(words, Word{Text: wordList[0], Time: cursor})
+	cursor += weights[0]
+	for i := 1; i < len(wordList); i++ {
+		t := cursor
+		if t > maxEnd {
+			t = maxEnd
 		}
-		words = append(words, Word{Text: w, Time: t})
+		words = append(words, Word{Text: wordList[i], Time: t})
+		cursor += weights[i]
 	}
 	return words
 }
 
-// parseWordsWithTags — если есть <mm:ss.xx> теги в тексте,
-// возвращает слова с этими таймингами. Иначе nil.
 func parseWordsWithTags(text string, lineStart int64) []Word {
 	matches := wordRegex.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return nil
 	}
 	var words []Word
-	// текст перед первым тегом — если есть, ставим на lineStart
 	prefix := strings.TrimSpace(text[:matches[0][0]])
 	if prefix != "" {
 		for _, w := range strings.Fields(prefix) {
@@ -251,17 +288,14 @@ func parseWordsWithTags(text string, lineStart int64) []Word {
 		parts[1] = text[m[2]:m[3]]
 		parts[2] = text[m[4]:m[5]]
 		parts[3] = text[m[6]:m[7]]
-		t := parseWordTs(parts)
-		// содержимое после тега до следующего тега
+		t := parseSingleTs(parts)
 		end := len(text)
 		if i+1 < len(matches) {
 			end = matches[i+1][0]
 		}
 		chunk := strings.TrimSpace(text[m[1]:end])
 		if chunk != "" {
-			ws := strings.Fields(chunk)
-			for j, w := range ws {
-				// первому слову чанка — точное время тега, остальным — +step
+			for j, w := range strings.Fields(chunk) {
 				wt := t
 				if j > 0 {
 					wt = t + int64(j*80)
@@ -278,9 +312,7 @@ func parseLRC(src string) (*Lyrics, error) {
 		start int64
 		text  string
 	}
-
 	var rawLines []rawLine
-
 	for _, line := range strings.Split(src, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -290,24 +322,19 @@ func parseLRC(src string) (*Lyrics, error) {
 		if m == nil {
 			continue
 		}
-		// может быть несколько таймкодов подряд — дублируем строку для каждого
 		tsMatches := singleTsRegex.FindAllStringSubmatch(m[1], -1)
 		text := strings.TrimSpace(m[2])
 		for _, tm := range tsMatches {
-			start := parseSingleTs(tm)
-			rawLines = append(rawLines, rawLine{start: start, text: text})
+			rawLines = append(rawLines, rawLine{parseSingleTs(tm), text})
 		}
 	}
-
 	sort.SliceStable(rawLines, func(i, j int) bool { return rawLines[i].start < rawLines[j].start })
 
 	var lines []Line
 	for i, rl := range rawLines {
 		if rl.text == "" {
-			// пустая строка-пауза — пропускаем, но она «занимает» таймслот
 			continue
 		}
-
 		var nextStart int64
 		if i+1 < len(rawLines) {
 			nextStart = rawLines[i+1].start
@@ -322,41 +349,39 @@ func parseLRC(src string) (*Lyrics, error) {
 			maxEnd = nextStart
 		}
 
-		// отделяем бэк-вокал
 		mainText, backText, hasBack := splitBacking(rl.text)
 
-		// Если основного текста нет, а есть только скобки — всё в бэк
+		// только скобки — вся строка уходит в бэк
 		if mainText == "" && hasBack {
 			var backWords []Word
-			// есть ли теги в исходной строке?
 			backWords = parseWordsWithTags(rl.text, rl.start)
 			if backWords == nil {
 				backWords = distributeWords(backText, rl.start, maxEnd, 280)
 			}
+			var lastEnd int64
+			if len(backWords) > 0 {
+				lastEnd = backWords[len(backWords)-1].Time
+			}
 			lines = append(lines, Line{
-				Start:     rl.start,
-				Words:     nil,
-				BackWords: backWords,
-				Text:      "",
-				BackText:  backText,
+				Start:       rl.start,
+				BackWords:   backWords,
+				BackText:    backText,
+				BackLastEnd: lastEnd,
 			})
 			continue
 		}
 
-		// главная строка: теги в её части или равномерное распределение
-		var mainWords []Word
-		mainWords = parseWordsWithTags(mainText, rl.start)
+		var mainWords []Word = parseWordsWithTags(mainText, rl.start)
 		if mainWords == nil {
-			// фиксируем длительность по 320 мс/слово, но не выходим за maxEnd
+			// 320 мс на слог — естественнее, чем на слово
 			mainWords = distributeWords(mainText, rl.start, maxEnd, 320)
 		}
 
 		var backWords []Word
+		var backLastEnd int64
 		if hasBack {
 			backWords = parseWordsWithTags(backText, rl.start)
 			if backWords == nil {
-				// бэк начинается после окончания основных слов (последнее слово + 60 мс),
-				// но не позже, чем maxEnd - 280*len(back)
 				var backStart int64
 				if len(mainWords) > 0 {
 					backStart = mainWords[len(mainWords)-1].Time + 60
@@ -368,17 +393,20 @@ func parseLRC(src string) (*Lyrics, error) {
 				}
 				backWords = distributeWords(backText, backStart, maxEnd, 280)
 			}
+			if len(backWords) > 0 {
+				backLastEnd = backWords[len(backWords)-1].Time
+			}
 		}
 
 		lines = append(lines, Line{
-			Start:     rl.start,
-			Words:     mainWords,
-			BackWords: backWords,
-			Text:      mainText,
-			BackText:  backText,
+			Start:       rl.start,
+			Words:       mainWords,
+			BackWords:   backWords,
+			Text:        mainText,
+			BackText:    backText,
+			BackLastEnd: backLastEnd,
 		})
 	}
-
 	return &Lyrics{Lines: lines}, nil
 }
 
@@ -394,13 +422,6 @@ func (l *Lyrics) GetLineAt(posMs int64) *Line {
 	return result
 }
 
-func (l *Lyrics) NextLineStart(idx int) int64 {
-	if idx+1 < len(l.Lines) {
-		return l.Lines[idx+1].Start
-	}
-	return -1
-}
-
 func (l *Line) VisibleWords(posMs int64) string {
 	var visible []string
 	for _, w := range l.Words {
@@ -411,6 +432,8 @@ func (l *Line) VisibleWords(posMs int64) string {
 	return strings.Join(visible, " ")
 }
 
+// VisibleBackWords — аналогично, но для бэка. Параметр posMs — момент,
+// когда бэк ещё «жив» (TUI может передать позицию с учётом backEndsAt).
 func (l *Line) VisibleBackWords(posMs int64) string {
 	var visible []string
 	for _, w := range l.BackWords {

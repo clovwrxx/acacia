@@ -19,6 +19,9 @@ const (
 	offsetIndicator = 1 * time.Second
 	posDriftLimit   = 600
 	fadeDurMs       = 180
+	wordFadeMs      = 120
+	backFadeMs      = 250
+	backHoldMs      = 1800 // минимум после последнего слова бэка
 )
 
 type tickMsg time.Time
@@ -35,14 +38,32 @@ type lyricsLoadedMsg struct {
 
 type clearOffsetMsg struct{}
 
+// слово с временем появления для анимации
+type renderedWord struct {
+	Text      string
+	Appeared  time.Time
+	Timestamp int64
+}
+
 type model struct {
 	width, height int
-	mainLine      string
-	backLine      string
 	lyrics        *Lyrics
 	lineIdx       int
 	lastArtist    string
 	lastTitle     string
+
+	// главная строка
+	mainWords   []renderedWord
+	mainWordAt  time.Time // когда появилось последнее слово
+	lineShownAt time.Time
+	lineEndsAt  time.Time
+	mainText    string
+
+	// бэк-вокал (живёт дольше)
+	backWords   []renderedWord
+	backShownAt time.Time
+	backEndsAt  time.Time
+	backText    string
 
 	offsetMs    int64
 	offsetUntil time.Time
@@ -52,21 +73,16 @@ type model struct {
 	baseTime  time.Time
 	isPlaying bool
 
-	// анимация появления/затухания
-	lineShownAt  time.Time
-	lineShownIdx int
-	lineEndsAt   time.Time
-
 	textColor string
 	err       error
 }
 
 func newModel(offsetMs int64, textColor string) model {
 	return model{
-		offsetMs:     offsetMs,
-		wordMode:     true,
-		textColor:    textColor,
-		lineShownIdx: -1,
+		offsetMs:  offsetMs,
+		wordMode:  true,
+		textColor: textColor,
+		lineIdx:   -1,
 	}
 }
 
@@ -75,9 +91,7 @@ func (m model) Init() tea.Cmd {
 }
 
 func (m model) renderTick() tea.Cmd {
-	return tea.Tick(renderTick, func(t time.Time) tea.Msg {
-		return tickMsg(t)
-	})
+	return tea.Tick(renderTick, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
 func (m model) syncPlayer() tea.Cmd {
@@ -99,7 +113,6 @@ func (m model) currentPosition(now time.Time) int64 {
 	return pos
 }
 
-// parseHexColor — "#rrggbb" -> color.RGBA
 func parseHexColor(s string) color.RGBA {
 	s = strings.TrimPrefix(s, "#")
 	if len(s) != 6 {
@@ -110,6 +123,8 @@ func parseHexColor(s string) color.RGBA {
 	b, _ := strconv.ParseUint(s[4:6], 16, 8)
 	return color.RGBA{uint8(r), uint8(g), uint8(b), 255}
 }
+
+func hex(c color.RGBA) lipgloss.Color { return lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B)) }
 
 func lerpColor(a, b color.RGBA, t float64) color.RGBA {
 	if t < 0 {
@@ -126,47 +141,173 @@ func lerpColor(a, b color.RGBA, t float64) color.RGBA {
 	}
 }
 
-// brightness — коэффициент яркости текста в текущий момент.
-// Учитывает fade-in от lineShownAt и fade-out до lineEndsAt.
-func (m model) brightness(now time.Time, shownAt, endsAt time.Time) float64 {
-	if shownAt.IsZero() {
-		return 1.0
+func smoothstep(t float64) float64 {
+	if t < 0 {
+		t = 0
 	}
-	inT := float64(now.Sub(shownAt)/time.Millisecond) / float64(fadeDurMs)
-	if inT < 1.0 {
-		if inT < 0 {
-			inT = 0
+	if t > 1 {
+		t = 1
+	}
+	return t * t * (3 - 2*t)
+}
+
+// transitionBrightness — fade-in от start по fadeMs + fade-out до end за fadeMs.
+func transitionBrightness(now, start, end time.Time, fadeIn, fadeOut time.Duration) float64 {
+	k := 1.0
+	if !start.IsZero() {
+		elapsed := now.Sub(start)
+		if elapsed < fadeIn {
+			k = smoothstep(float64(elapsed) / float64(fadeIn))
 		}
-		return inT
 	}
-	if !endsAt.IsZero() {
-		remaining := float64(endsAt.Sub(now)/time.Millisecond) / float64(fadeDurMs)
-		if remaining < 1.0 {
-			if remaining < 0 {
-				remaining = 0
+	if !end.IsZero() {
+		remaining := end.Sub(now)
+		if remaining < fadeOut {
+			out := smoothstep(float64(remaining) / float64(fadeOut))
+			if out < k {
+				k = out
 			}
-			// плавная кривая — не линейный спад
-			return math.Pow(remaining, 0.7)
 		}
 	}
-	return 1.0
+	return k
+}
+
+// обновляем видимые слова основной строки
+func (m *model) updateMainLine(now time.Time, pos int64, line *Line) {
+	if line == nil {
+		m.mainWords = nil
+		m.mainText = ""
+		return
+	}
+	// режим «вся строка» — все слова сразу
+	if !m.wordMode {
+		m.mainText = line.Text
+		// синхронизируем fade-in с началом строки
+		if m.lineShownAt.IsZero() || m.lineShownAt.Before(now.Add(-time.Duration(fadeDurMs)*time.Millisecond)) && m.lineShownAt.Equal(now) {
+			// noop
+		}
+		m.mainWords = nil
+		return
+	}
+	m.mainText = ""
+
+	visible := make([]renderedWord, 0, len(line.Words))
+	for _, w := range line.Words {
+		if w.Time <= pos {
+			visible = append(visible, renderedWord{
+				Text:      w.Text,
+				Timestamp: w.Time,
+			})
+		}
+	}
+	// обновляем appeared-время: если слова не было в m.mainWords — ставим now
+	prev := make(map[int64]time.Time, len(m.mainWords))
+	for _, w := range m.mainWords {
+		prev[w.Timestamp] = w.Appeared
+	}
+	for i := range visible {
+		if ap, ok := prev[visible[i].Timestamp]; ok {
+			visible[i].Appeared = ap
+		} else {
+			// новое слово — анимируем с текущего момента
+			// но не позже «времени его появления по таймлайну»
+			delayMs := pos - visible[i].Timestamp
+			appeared := now.Add(-time.Duration(delayMs) * time.Millisecond)
+			// не даём уйти в прошлое дальше wordFadeMs
+			if now.Sub(appeared) > time.Duration(wordFadeMs)*time.Millisecond {
+				appeared = now.Add(-time.Duration(wordFadeMs) * time.Millisecond)
+			}
+			visible[i].Appeared = appeared
+		}
+	}
+	m.mainWords = visible
+}
+
+// обновляем бэк-вокал
+func (m *model) updateBack(now time.Time, pos int64, line *Line) {
+	// Если бэк ещё «жив» и текущая строка не имеет своего бэка —
+	// не трогаем существующий backWords, пока не истечёт backEndsAt.
+	if line == nil || len(line.BackWords) == 0 {
+		if !m.backEndsAt.IsZero() && now.Before(m.backEndsAt) {
+			return
+		}
+		m.backWords = nil
+		m.backText = ""
+		return
+	}
+
+	// Появился новый бэк — начинаем с нуля
+	if !m.backShownAt.IsZero() && m.backShownAt.Before(now) && !m.backWordsBelongTo(line) {
+		// новый бэк для этой строки
+	}
+
+	visible := make([]renderedWord, 0, len(line.BackWords))
+	for _, w := range line.BackWords {
+		if w.Time <= pos {
+			visible = append(visible, renderedWord{Text: w.Text, Timestamp: w.Time})
+		}
+	}
+	prev := make(map[int64]time.Time, len(m.backWords))
+	for _, w := range m.backWords {
+		prev[w.Timestamp] = w.Appeared
+	}
+	for i := range visible {
+		if ap, ok := prev[visible[i].Timestamp]; ok {
+			visible[i].Appeared = ap
+		} else {
+			delayMs := pos - visible[i].Timestamp
+			appeared := now.Add(-time.Duration(delayMs) * time.Millisecond)
+			if now.Sub(appeared) > time.Duration(wordFadeMs)*time.Millisecond {
+				appeared = now.Add(-time.Duration(wordFadeMs) * time.Millisecond)
+			}
+			visible[i].Appeared = appeared
+		}
+	}
+
+	// пересчитываем время окончания бэка: max(lastBackWord + backHoldMs, конец строки)
+	if len(line.BackWords) > 0 {
+		lastBack := line.BackWords[len(line.BackWords)-1].Time
+		posForEnd := lastBack
+		if posForEnd < pos {
+			posForEnd = pos
+		}
+		holdUntilMs := lastBack + backHoldMs
+		delta := holdUntilMs - pos
+		if delta < 0 {
+			delta = 0
+		}
+		newEndsAt := now.Add(time.Duration(delta) * time.Millisecond)
+		if m.backEndsAt.IsZero() || newEndsAt.After(m.backEndsAt) || !m.backWordsBelongTo(line) {
+			m.backEndsAt = newEndsAt
+		}
+	}
+	if m.backShownAt.IsZero() || !m.backWordsBelongTo(line) {
+		m.backShownAt = now
+	}
+	m.backWords = visible
+	m.backText = line.BackText
+}
+
+func (m *model) backWordsBelongTo(line *Line) bool {
+	// грубая эвристика: сравниваем текст
+	return m.backText == line.BackText
 }
 
 func (m *model) updateVisible(now time.Time) {
 	if m.lyrics == nil {
-		m.mainLine = ""
-		m.backLine = ""
+		m.mainWords = nil
+		m.mainText = ""
+		if !m.backEndsAt.IsZero() && now.Before(m.backEndsAt) {
+			return
+		}
+		m.backWords = nil
+		m.backText = ""
 		return
 	}
 	pos := m.currentPosition(now)
 	line := m.lyrics.GetLineAt(pos)
-	if line == nil {
-		m.mainLine = ""
-		m.backLine = ""
-		return
-	}
 
-	// определяем индекс текущей строки
+	// индекс текущей строки
 	idx := -1
 	for i := range m.lyrics.Lines {
 		if m.lyrics.Lines[i].Start <= pos {
@@ -175,17 +316,12 @@ func (m *model) updateVisible(now time.Time) {
 			break
 		}
 	}
-	if idx >= 0 && idx != m.lineShownIdx {
-		m.lineShownIdx = idx
+	if idx >= 0 && idx != m.lineIdx {
+		m.lineIdx = idx
 		m.lineShownAt = now
-		// когда наступит следующая строка (для fade-out)
-		var nextStart int64 = -1
+		// время конца основной строки — начало следующей
 		if idx+1 < len(m.lyrics.Lines) {
-			nextStart = m.lyrics.Lines[idx+1].Start
-		}
-		if nextStart > 0 {
-			// endsAt — момент смены строки минус offset в терминах локального времени
-			// проще хранить как wallTime: now + (nextStart - pos)
+			nextStart := m.lyrics.Lines[idx+1].Start
 			delta := nextStart - pos
 			if delta < 0 {
 				delta = 0
@@ -196,13 +332,8 @@ func (m *model) updateVisible(now time.Time) {
 		}
 	}
 
-	if m.wordMode {
-		m.mainLine = line.VisibleWords(pos)
-		m.backLine = line.VisibleBackWords(pos)
-	} else {
-		m.mainLine = line.Text
-		m.backLine = line.BackText
-	}
+	m.updateMainLine(now, pos, line)
+	m.updateBack(now, pos, line)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -213,6 +344,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "w":
 			m.wordMode = !m.wordMode
+			// сбрасываем appeared-времена, чтобы показать/скрыть корректно
+			m.mainWords = nil
 			m.updateVisible(time.Now())
 			return m, nil
 		case "+", "=":
@@ -234,20 +367,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			saveOffset(m.offsetMs)
 			return m, tea.Tick(offsetIndicator, func(time.Time) tea.Msg { return clearOffsetMsg{} })
 		}
-
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 		return m, nil
-
 	case tickMsg:
 		now := time.Time(msg)
 		m.updateVisible(now)
 		return m, m.renderTick()
-
 	case clearOffsetMsg:
 		return m, nil
-
 	case syncMsg:
 		if msg.err != nil || msg.state == nil {
 			return m, m.syncPlayer()
@@ -266,10 +395,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if st.Artist != m.lastArtist || st.Title != m.lastTitle {
 			m.lastArtist = st.Artist
 			m.lastTitle = st.Title
-			m.mainLine = ""
-			m.backLine = ""
+			m.mainWords = nil
+			m.mainText = ""
+			m.backWords = nil
+			m.backText = ""
 			m.lyrics = nil
-			m.lineShownIdx = -1
+			m.lineIdx = -1
+			m.backEndsAt = time.Time{}
 			m.basePos = st.Position
 			m.baseTime = now
 			m.updateVisible(now)
@@ -283,18 +415,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.updateVisible(now)
 		return m, m.syncPlayer()
-
 	case lyricsLoadedMsg:
 		if msg.err != nil {
 			m.err = msg.err
 			m.lyrics = nil
-			m.mainLine = ""
-			m.backLine = ""
 			return m, nil
 		}
 		m.err = nil
 		m.lyrics = msg.lyrics
-		m.lineShownIdx = -1
+		m.lineIdx = -1
 		m.updateVisible(time.Now())
 		return m, nil
 	}
@@ -308,55 +437,133 @@ func abs(x int64) int64 {
 	return x
 }
 
+// рендерит одну строку со словами, учитывая per-word fade-in
+func renderWords(words []renderedWord, now time.Time, col color.RGBA, bold, italic bool) string {
+	if len(words) == 0 {
+		return ""
+	}
+	base := color.RGBA{0, 0, 0, 255}
+	var b strings.Builder
+	for i, w := range words {
+		if i > 0 {
+			b.WriteString(" ")
+		}
+		k := transitionBrightness(
+			now,
+			w.Appeared,
+			time.Time{}, // fade-out не per-word
+			time.Duration(wordFadeMs)*time.Millisecond,
+			0,
+		)
+		c := lerpColor(base, col, k)
+		st := lipgloss.NewStyle().Foreground(hex(c))
+		if bold {
+			st = st.Bold(true)
+		}
+		if italic {
+			st = st.Italic(true)
+		}
+		b.WriteString(st.Render(w.Text))
+	}
+	return b.String()
+}
+
 func (m model) View() string {
 	now := time.Now()
 	base := parseHexColor(m.textColor)
-	bg := color.RGBA{0, 0, 0, 255}
 
-	// главная строка
-	main := m.mainLine
-	if main == "" {
-		main = ""
+	// ===== основная строка =====
+	var mainRendered string
+	if !m.wordMode {
+		// вся строка целиком с общим fade-in/fade-out
+		k := transitionBrightness(now, m.lineShownAt, m.lineEndsAt,
+			time.Duration(fadeDurMs)*time.Millisecond,
+			time.Duration(fadeDurMs)*time.Millisecond)
+		c := lerpColor(color.RGBA{0, 0, 0, 255}, base, k)
+		mainRendered = lipgloss.NewStyle().Align(lipgloss.Center).Width(m.width).Bold(true).Foreground(hex(c)).Render(m.mainText)
+	} else {
+		// per-word fade-in
+		wordsStr := renderWords(m.mainWords, now, base, true, false)
+		// лёгкий fade-out всей строки ближе к концу
+		if !m.lineEndsAt.IsZero() {
+			remaining := m.lineEndsAt.Sub(now)
+			if remaining < time.Duration(fadeDurMs)*time.Millisecond && remaining >= 0 {
+				k := smoothstep(float64(remaining) / float64(time.Duration(fadeDurMs)*time.Millisecond))
+				faded := lipgloss.NewStyle().
+					Foreground(hex(lerpColor(color.RGBA{0, 0, 0, 255}, base, k))).
+					Align(lipgloss.Center).Width(m.width).
+					Bold(true)
+				mainRendered = faded.Render(plainWords(m.mainWords))
+			} else {
+				mainRendered = lipgloss.NewStyle().Align(lipgloss.Center).Width(m.width).Render(wordsStr)
+			}
+		} else {
+			mainRendered = lipgloss.NewStyle().Align(lipgloss.Center).Width(m.width).Render(wordsStr)
+		}
 	}
-	mainBright := m.brightness(now, m.lineShownAt, m.lineEndsAt)
-	mainCol := lerpColor(bg, base, mainBright)
 
-	// бэк-вокал: 65% яркости + курсив
-	back := m.backLine
-	backBright := m.brightness(now, m.lineShownAt, m.lineEndsAt) * 0.65
-	backCol := lerpColor(bg, base, backBright)
+	// ===== бэк-вокал =====
+	var backRendered string
+	if len(m.backWords) > 0 {
+		backCol := lerpColor(color.RGBA{0, 0, 0, 255}, base, 0.65)
+		// общий fade-in/fade-out бэка
+		backK := transitionBrightness(now, m.backShownAt, m.backEndsAt,
+			time.Duration(fadeDurMs)*time.Millisecond,
+			time.Duration(backFadeMs)*time.Millisecond)
+		scaledCol := lerpColor(color.RGBA{0, 0, 0, 255}, backCol, backK)
+		wordsStr := renderWordsWithBase(m.backWords, now, backCol, scaledCol, true)
+		backRendered = lipgloss.NewStyle().Align(lipgloss.Center).Width(m.width).Italic(true).Render(wordsStr)
+	}
 
-	mainStyle := lipgloss.NewStyle().
-		Align(lipgloss.Center).
-		Bold(true).
-		Width(m.width).Foreground(lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", mainCol.R, mainCol.G, mainCol.B)))
-	backStyle := lipgloss.NewStyle().
-		Align(lipgloss.Center).
-		Italic(true).
-		Width(m.width).Foreground(lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", backCol.R, backCol.G, backCol.B)))
-
-	// вертикальный центр: main + пустая строка + back
-	mainLineStr := mainStyle.Render(main)
-	backLineStr := backStyle.Render(back)
-
-	// считаем количество строк, чтобы центрировать блок по вертикали
+	// ===== вертикальное центрирование =====
 	padTop := (m.height - 3) / 2
 	if padTop < 0 {
 		padTop = 0
 	}
-	var b strings.Builder
+	var out strings.Builder
 	for i := 0; i < padTop; i++ {
-		b.WriteString("\n")
+		out.WriteString("\n")
 	}
-	b.WriteString(mainLineStr)
-	b.WriteString("\n")
-	b.WriteString(backLineStr)
+	out.WriteString(mainRendered)
+	out.WriteString("\n")
+	out.WriteString(backRendered)
 
-	out := b.String()
+	res := out.String()
 
 	if time.Now().Before(m.offsetUntil) {
 		hint := fmt.Sprintf("offset: %+dms", m.offsetMs)
-		out += "\n" + lipgloss.NewStyle().Faint(true).Width(m.width).Render(hint)
+		res += "\n" + lipgloss.NewStyle().Faint(true).Width(m.width).Render(hint)
 	}
-	return out
+	return res
 }
+
+func plainWords(words []renderedWord) string {
+	parts := make([]string, len(words))
+	for i, w := range words {
+		parts[i] = w.Text
+	}
+	return strings.Join(parts, " ")
+}
+
+// renderWordsWithBase рендерит слова с per-word fade-in, но базовым цветом scaledCol
+// (уже с учётом общего fade бэка).
+func renderWordsWithBase(words []renderedWord, now time.Time, fullCol, scaledCol color.RGBA, italic bool) string {
+	var b strings.Builder
+	for i, w := range words {
+		if i > 0 {
+			b.WriteString(" ")
+		}
+		k := transitionBrightness(now, w.Appeared, time.Time{},
+			time.Duration(wordFadeMs)*time.Millisecond, 0)
+		// интерполируем от фона к scaledCol (уже потушенному)
+		c := lerpColor(color.RGBA{0, 0, 0, 255}, scaledCol, k)
+		st := lipgloss.NewStyle().Foreground(hex(c))
+		if italic {
+			st = st.Italic(true)
+		}
+		b.WriteString(st.Render(w.Text))
+	}
+	return b.String()
+}
+
+var _ = math.Pow
