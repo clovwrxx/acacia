@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-const usageText = `acacia — минималистичный TUI-плеер текстов песен (D-Bus MPRIS)
+const usageText = `acacia 0.3.0 — минималистичный TUI-плеер текстов песен
 
 ИСПОЛЬЗОВАНИЕ:
   acacia [команда] [флаги]
@@ -19,20 +20,21 @@ const usageText = `acacia — минималистичный TUI-плеер те
   version                Показать версию
 
 ФЛАГИ:
-  --font "Name"          (требует --window) шрифт для нового окна терминала
+  --font "Name"          (требует --window) шрифт для нового окна
   --size N               (требует --window) размер шрифта
-  --window               Перезапустить TUI в новом окне kitty с заданным шрифтом
-  --offset N             Смещение текста в мс (перекрывает config.toml)
+  --window               Перезапустить в новом окне kitty
+  --offset N             Смещение текста в мс
+  --clear-cache          Удалить кэш текстов и выйти
   --run                  Внутренний флаг
   --config               Показать путь к config.toml
   --version              Показать версию
 
 КЛАВИШИ В TUI:
   q, Ctrl+C              Выход
-  w                      Переключить режим: по словам / вся строка
-  +  / =                 Сдвинуть текст вперёд на +100 мс
-  -  / _                 Сдвинуть текст назад на -100 мс
-  0                      Сбросить offset в 0
+  w                      Режим: слова / вся строка
+  +  / =                 +100 мс
+  -  / _                 -100 мс
+  0                      Сброс offset
 
 КОНФИГ:
   ~/.config/acacia/config.toml
@@ -44,7 +46,7 @@ const usageText = `acacia — минималистичный TUI-плеер те
   text_color  = "#ffffff"
 `
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -60,9 +62,10 @@ func main() {
 
 	fontFlag := flag.String("font", "", "font family (requires --window)")
 	sizeFlag := flag.Int("size", 0, "font size (requires --window)")
-	windowFlag := flag.Bool("window", false, "relaunch in new kitty window with font/size")
+	windowFlag := flag.Bool("window", false, "relaunch in new kitty window")
 	offsetFlag := flag.Int64("offset", -9999999, "lyrics offset in ms")
-	runFlag := flag.Bool("run", false, "internal: run TUI directly")
+	clearCacheFlag := flag.Bool("clear-cache", false, "clear lyrics cache and exit")
+	runFlag := flag.Bool("run", false, "internal")
 	configFlag := flag.Bool("config", false, "print config path")
 	versionFlag := flag.Bool("version", false, "print version")
 	flag.Usage = func() { fmt.Print(usageText) }
@@ -73,12 +76,33 @@ func main() {
 		return
 	}
 
+	if *clearCacheFlag {
+		home, _ := os.UserHomeDir()
+		dir := filepath.Join(home, ".cache", "acacia")
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cache: %v\n", err)
+			os.Exit(1)
+		}
+		n := 0
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if filepath.Ext(e.Name()) == ".json" {
+				os.Remove(filepath.Join(dir, e.Name()))
+				n++
+			}
+		}
+		fmt.Printf("cleared %d cache file(s) in %s\n", n, dir)
+		return
+	}
+
 	cfg, err := loadOrCreateConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(1)
 	}
-
 	if *configFlag {
 		fmt.Println(configPath())
 		return
@@ -89,7 +113,6 @@ func main() {
 		offset = *offsetFlag
 	}
 
-	// Перезапуск окна — только по явному --window
 	if !*runFlag && *windowFlag {
 		font := cfg.FontFamily
 		size := cfg.FontSize
@@ -122,7 +145,6 @@ func main() {
 		return
 	}
 
-	// Без --window флаги --font/--size не действуют
 	if *fontFlag != "" || *sizeFlag != 0 {
 		fmt.Fprintln(os.Stderr, "note: --font/--size require --window to take effect")
 	}
