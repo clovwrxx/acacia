@@ -9,25 +9,27 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-const usageText = `acacia — минималистичный TUI-плеер текстов песен
+const usageText = `acacia — минималистичный TUI-плеер текстов песен (D-Bus MPRIS)
 
 ИСПОЛЬЗОВАНИЕ:
   acacia [команда] [флаги]
 
 КОМАНДЫ:
-  commands, help         Показать этот список команд и флагов
+  commands, help         Показать этот список
   version                Показать версию
 
 ФЛАГИ:
-  --font "Name"          Семейство шрифта терминала
-  --size N               Размер шрифта терминала
+  --font "Name"          (требует --window) шрифт для нового окна терминала
+  --size N               (требует --window) размер шрифта
+  --window               Перезапустить TUI в новом окне kitty с заданным шрифтом
   --offset N             Смещение текста в мс (перекрывает config.toml)
-  --run                  Внутренний флаг: запустить TUI напрямую
+  --run                  Внутренний флаг
   --config               Показать путь к config.toml
   --version              Показать версию
 
 КЛАВИШИ В TUI:
   q, Ctrl+C              Выход
+  w                      Переключить режим: по словам / вся строка
   +  / =                 Сдвинуть текст вперёд на +100 мс
   -  / _                 Сдвинуть текст назад на -100 мс
   0                      Сбросить offset в 0
@@ -39,9 +41,10 @@ const usageText = `acacia — минималистичный TUI-плеер те
   font_family = "JetBrainsMono Nerd Font"
   font_size   = 32
   offset_ms   = 0
+  text_color  = "#ffffff"
 `
 
-const version = "0.1.1"
+const version = "0.2.0"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -55,11 +58,12 @@ func main() {
 		}
 	}
 
-	fontFlag := flag.String("font", "", "font family for terminal")
-	sizeFlag := flag.Int("size", 0, "font size for terminal")
-	offsetFlag := flag.Int64("offset", -9999999, "lyrics offset in ms (overrides config)")
+	fontFlag := flag.String("font", "", "font family (requires --window)")
+	sizeFlag := flag.Int("size", 0, "font size (requires --window)")
+	windowFlag := flag.Bool("window", false, "relaunch in new kitty window with font/size")
+	offsetFlag := flag.Int64("offset", -9999999, "lyrics offset in ms")
 	runFlag := flag.Bool("run", false, "internal: run TUI directly")
-	configFlag := flag.Bool("config", false, "print path to config.toml")
+	configFlag := flag.Bool("config", false, "print config path")
 	versionFlag := flag.Bool("version", false, "print version")
 	flag.Usage = func() { fmt.Print(usageText) }
 	flag.Parse()
@@ -80,20 +84,21 @@ func main() {
 		return
 	}
 
-	font := cfg.FontFamily
-	size := cfg.FontSize
 	offset := cfg.OffsetMs
-	if *fontFlag != "" {
-		font = *fontFlag
-	}
-	if *sizeFlag != 0 {
-		size = *sizeFlag
-	}
 	if *offsetFlag != -9999999 {
 		offset = *offsetFlag
 	}
 
-	if !*runFlag && (*fontFlag != "" || *sizeFlag != 0) {
+	// Перезапуск окна — только по явному --window
+	if !*runFlag && *windowFlag {
+		font := cfg.FontFamily
+		size := cfg.FontSize
+		if *fontFlag != "" {
+			font = *fontFlag
+		}
+		if *sizeFlag != 0 {
+			size = *sizeFlag
+		}
 		terminal := cfg.Terminal
 		if terminal == "" {
 			terminal = "kitty"
@@ -117,7 +122,12 @@ func main() {
 		return
 	}
 
-	p := tea.NewProgram(newModel(offset), tea.WithAltScreen())
+	// Без --window флаги --font/--size не действуют
+	if *fontFlag != "" || *sizeFlag != 0 {
+		fmt.Fprintln(os.Stderr, "note: --font/--size require --window to take effect")
+	}
+
+	p := tea.NewProgram(newModel(offset, cfg.TextColor), tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "acacia error: %v\n", err)
 		os.Exit(1)

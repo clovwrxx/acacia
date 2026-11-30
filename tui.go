@@ -11,8 +11,9 @@ import (
 const (
 	renderTick      = 30 * time.Millisecond
 	syncTick        = 500 * time.Millisecond
-	offsetStep      = 100 // мс
+	offsetStep      = 100
 	offsetIndicator = 1 * time.Second
+	posDriftLimit   = 600 // мс: если расхождение больше — ресинк
 )
 
 type tickMsg time.Time
@@ -36,18 +37,20 @@ type model struct {
 	lastArtist    string
 	lastTitle     string
 
-	offsetMs     int64
-	offsetUntil  time.Time
-	basePos      int64
-	baseTime     time.Time
-	isPlaying    bool
-	playerStatus string
+	offsetMs    int64
+	offsetUntil time.Time
+	wordMode    bool // true = по словам, false = вся строка
 
-	err error
+	basePos   int64
+	baseTime  time.Time
+	isPlaying bool
+
+	textColor string
+	err       error
 }
 
-func newModel(offsetMs int64) model {
-	return model{offsetMs: offsetMs}
+func newModel(offsetMs int64, textColor string) model {
+	return model{offsetMs: offsetMs, wordMode: true, textColor: textColor}
 }
 
 func (m model) Init() tea.Cmd {
@@ -86,10 +89,15 @@ func (m *model) updateVisibleLine(now time.Time) {
 	}
 	pos := m.currentPosition(now)
 	line := m.lyrics.GetLineAt(pos)
-	if line != nil {
+	if line == nil {
+		m.currentLine = ""
+		return
+	}
+	if m.wordMode {
 		m.currentLine = line.VisibleWords(pos)
 	} else {
-		m.currentLine = ""
+		// вся строка целиком (даже до первого слова)
+		m.currentLine = line.Text
 	}
 }
 
@@ -99,10 +107,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
+		case "w":
+			m.wordMode = !m.wordMode
+			m.updateVisibleLine(time.Now())
+			return m, nil
 		case "+", "=":
 			m.offsetMs += offsetStep
 			m.offsetUntil = time.Now().Add(offsetIndicator)
 			m.updateVisibleLine(time.Now())
+			saveOffset(m.offsetMs)
 			return m, tea.Tick(offsetIndicator, func(time.Time) tea.Msg {
 				return clearOffsetMsg{}
 			})
@@ -110,6 +123,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.offsetMs -= offsetStep
 			m.offsetUntil = time.Now().Add(offsetIndicator)
 			m.updateVisibleLine(time.Now())
+			saveOffset(m.offsetMs)
 			return m, tea.Tick(offsetIndicator, func(time.Time) tea.Msg {
 				return clearOffsetMsg{}
 			})
@@ -117,6 +131,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.offsetMs = 0
 			m.offsetUntil = time.Now().Add(offsetIndicator)
 			m.updateVisibleLine(time.Now())
+			saveOffset(m.offsetMs)
 			return m, tea.Tick(offsetIndicator, func(time.Time) tea.Msg {
 				return clearOffsetMsg{}
 			})
@@ -133,34 +148,43 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.renderTick()
 
 	case clearOffsetMsg:
-		// просто перерисовка — флаг отображения проверим в View по времени
 		return m, nil
 
 	case syncMsg:
-		if msg.err == nil && msg.state != nil {
-			st := msg.state
-			m.playerStatus = st.Status
-			m.isPlaying = st.Status == "Playing"
-
-			m.basePos = st.Position
-			m.baseTime = time.Now()
-
-			if st.Artist != m.lastArtist || st.Title != m.lastTitle {
-				m.lastArtist = st.Artist
-				m.lastTitle = st.Title
-				m.currentLine = ""
-				m.lyrics = nil
-				m.updateVisibleLine(m.baseTime)
-				return m, tea.Batch(
-					m.syncPlayer(),
-					func() tea.Msg {
-						ly, err := fetchLyrics(st.Artist, st.Title)
-						return lyricsLoadedMsg{ly, err}
-					},
-				)
-			}
-			m.updateVisibleLine(m.baseTime)
+		if msg.err != nil || msg.state == nil {
+			return m, m.syncPlayer()
 		}
+		st := msg.state
+		m.isPlaying = st.Status == "Playing"
+
+		// Интерполяция: ресинк только при реальном скачке > posDriftLimit
+		now := time.Now()
+		expected := m.basePos
+		if m.isPlaying {
+			expected += int64(now.Sub(m.baseTime) / time.Millisecond)
+		}
+		if abs(st.Position-expected) > posDriftLimit {
+			m.basePos = st.Position
+			m.baseTime = now
+		}
+
+		if st.Artist != m.lastArtist || st.Title != m.lastTitle {
+			m.lastArtist = st.Artist
+			m.lastTitle = st.Title
+			m.currentLine = ""
+			m.lyrics = nil
+			m.basePos = st.Position
+			m.baseTime = now
+			m.updateVisibleLine(now)
+			return m, tea.Batch(
+				m.syncPlayer(),
+				func() tea.Msg {
+					ly, err := fetchLyrics(st.Artist, st.Title)
+					return lyricsLoadedMsg{ly, err}
+				},
+			)
+		}
+		m.updateVisibleLine(now)
 		return m, m.syncPlayer()
 
 	case lyricsLoadedMsg:
@@ -179,6 +203,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func abs(x int64) int64 {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
 var (
 	textStyle = lipgloss.NewStyle().
 			Align(lipgloss.Center, lipgloss.Center).
@@ -194,14 +225,18 @@ func (m model) View() string {
 		content = " "
 	}
 
-	main := textStyle.
+	ts := textStyle
+	if m.textColor != "" {
+		ts = ts.Foreground(lipgloss.Color(m.textColor))
+	}
+
+	main := ts.
 		Width(m.width).
 		Height(m.height).
 		Render(content)
 
 	if time.Now().Before(m.offsetUntil) {
 		hint := fmt.Sprintf("offset: %+dms", m.offsetMs)
-		// прижимаем подсказку к низу экрана
 		return main + "\n" + offsetStyle.Width(m.width).Render(hint)
 	}
 	return main

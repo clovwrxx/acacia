@@ -18,6 +18,10 @@ type lrclibResponse struct {
 	SyncedLyrics string `json:"syncedLyrics"`
 }
 
+type searchResult struct {
+	SyncedLyrics string `json:"syncedLyrics"`
+}
+
 type Word struct {
 	Text string
 	Time int64
@@ -41,6 +45,20 @@ var cacheDir = func() string {
 var lineRegex = regexp.MustCompile(`^\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)$`)
 var wordRegex = regexp.MustCompile(`<(\d{2}):(\d{2})\.(\d{2,3})>([^<]*)`)
 
+// cleanTrackName убирает (Remastered), [feat. ...], - Live и т.п.
+func cleanTrackName(title string) string {
+	// круглые скобки
+	reParen := regexp.MustCompile(`\s*\([^)]*\)`)
+	title = reParen.ReplaceAllString(title, "")
+	// квадратные скобки
+	reBracket := regexp.MustCompile(`\s*\[[^\]]*\]`)
+	title = reBracket.ReplaceAllString(title, "")
+	// дефисные хвосты: " - Live", " - Remastered 2011" и т.п.
+	reDash := regexp.MustCompile(`\s+-\s+.*$`)
+	title = reDash.ReplaceAllString(title, "")
+	return strings.TrimSpace(title)
+}
+
 func fetchLyrics(artist, title string) (*Lyrics, error) {
 	cacheFile := filepath.Join(cacheDir, sanitizeFilename(artist)+" - "+sanitizeFilename(title)+".json")
 	if data, err := os.ReadFile(cacheFile); err == nil {
@@ -50,36 +68,64 @@ func fetchLyrics(artist, title string) (*Lyrics, error) {
 		}
 	}
 
+	// Попытка 1: точный /api/get
 	u := fmt.Sprintf("https://lrclib.net/api/get?artist_name=%s&track_name=%s",
 		url.QueryEscape(artist), url.QueryEscape(title))
 	resp, err := http.Get(u)
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == 200 {
+			var lr lrclibResponse
+			if err := json.NewDecoder(resp.Body).Decode(&lr); err == nil && lr.SyncedLyrics != "" {
+				ly, err := parseLRC(lr.SyncedLyrics)
+				if err == nil {
+					saveCache(cacheFile, ly)
+					return ly, nil
+				}
+			}
+		}
+	}
+
+	// Попытка 2: поиск с очищенным названием
+	cleanTitle := cleanTrackName(title)
+	if cleanTitle == "" || cleanTitle == title {
+		// даже если не изменилось — всё равно пробуем search по "artist title"
+		cleanTitle = title
+	}
+	q := fmt.Sprintf("%s %s", artist, cleanTitle)
+	searchURL := fmt.Sprintf("https://lrclib.net/api/search?q=%s", url.QueryEscape(q))
+	sresp, err := http.Get(searchURL)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("search failed: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("lrclib returned %d", resp.StatusCode)
-	}
-
-	var lr lrclibResponse
-	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
-		return nil, err
-	}
-	if lr.SyncedLyrics == "" {
-		return nil, fmt.Errorf("no synced lyrics available")
+	defer sresp.Body.Close()
+	if sresp.StatusCode != 200 {
+		return nil, fmt.Errorf("search returned %d", sresp.StatusCode)
 	}
 
-	ly, err := parseLRC(lr.SyncedLyrics)
-	if err != nil {
-		return nil, err
+	var results []searchResult
+	if err := json.NewDecoder(sresp.Body).Decode(&results); err != nil {
+		return nil, fmt.Errorf("search decode: %w", err)
+	}
+	for _, r := range results {
+		if r.SyncedLyrics == "" {
+			continue
+		}
+		ly, err := parseLRC(r.SyncedLyrics)
+		if err != nil {
+			continue
+		}
+		saveCache(cacheFile, ly)
+		return ly, nil
 	}
 
+	return nil, fmt.Errorf("no synced lyrics found for %q / %q", artist, title)
+}
+
+func saveCache(path string, ly *Lyrics) {
 	os.MkdirAll(cacheDir, 0755)
 	data, _ := json.Marshal(ly)
-	os.WriteFile(cacheFile, data, 0644)
-
-	return ly, nil
+	os.WriteFile(path, data, 0644)
 }
 
 func sanitizeFilename(s string) string {
@@ -134,7 +180,6 @@ func parseLRC(src string) (*Lyrics, error) {
 		var words []Word
 		enhancedMatches := wordRegex.FindAllStringSubmatch(rl.text, -1)
 		if len(enhancedMatches) > 0 {
-			// Пословные теги — берём как есть.
 			for _, wm := range enhancedMatches {
 				t := parseTimestamp(wm)
 				text := strings.TrimSpace(wm[4])
@@ -143,8 +188,6 @@ func parseLRC(src string) (*Lyrics, error) {
 				}
 			}
 		} else {
-			// Пословных тегов нет. Считаем темп произнесения
-			// ~320 мс на слово, но не дольше до следующей строки.
 			var nextStart int64
 			if i+1 < len(rawLines) {
 				nextStart = rawLines[i+1].start
@@ -170,7 +213,6 @@ func parseLRC(src string) (*Lyrics, error) {
 				speakDuration = 150
 			}
 
-			// Первое слово — строго в момент startTime (без задержки).
 			totalChars := 0
 			for _, w := range wordList {
 				totalChars += len(w)
@@ -180,9 +222,6 @@ func parseLRC(src string) (*Lyrics, error) {
 			}
 
 			words = append(words, Word{Text: wordList[0], Time: rl.start})
-
-			// Остальные слова распределяем пропорционально длине символов
-			// внутри speakDuration, начиная от startTime.
 			if len(wordList) > 1 {
 				elapsedChars := len(wordList[0])
 				for _, w := range wordList[1:] {
