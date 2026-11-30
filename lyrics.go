@@ -134,6 +134,7 @@ func parseLRC(src string) (*Lyrics, error) {
 		var words []Word
 		enhancedMatches := wordRegex.FindAllStringSubmatch(rl.text, -1)
 		if len(enhancedMatches) > 0 {
+			// Пословные теги — берём как есть.
 			for _, wm := range enhancedMatches {
 				t := parseTimestamp(wm)
 				text := strings.TrimSpace(wm[4])
@@ -142,21 +143,34 @@ func parseLRC(src string) (*Lyrics, error) {
 				}
 			}
 		} else {
+			// Пословных тегов нет. Считаем темп произнесения
+			// ~320 мс на слово, но не дольше до следующей строки.
 			var nextStart int64
 			if i+1 < len(rawLines) {
 				nextStart = rawLines[i+1].start
 			} else {
 				nextStart = rl.start + 4000
 			}
-			duration := nextStart - rl.start
-			if duration <= 0 {
-				duration = 4000
+			realDuration := nextStart - rl.start
+			if realDuration <= 0 {
+				realDuration = 4000
 			}
 
 			wordList := strings.Fields(rl.text)
 			if len(wordList) == 0 {
 				continue
 			}
+
+			const msPerWord = 320
+			speakDuration := int64(msPerWord * len(wordList))
+			if speakDuration > realDuration {
+				speakDuration = realDuration
+			}
+			if speakDuration < 150 {
+				speakDuration = 150
+			}
+
+			// Первое слово — строго в момент startTime (без задержки).
 			totalChars := 0
 			for _, w := range wordList {
 				totalChars += len(w)
@@ -165,21 +179,22 @@ func parseLRC(src string) (*Lyrics, error) {
 				totalChars = 1
 			}
 
-			cursor := rl.start
-			elapsedChars := 0
-			for _, w := range wordList {
-				words = append(words, Word{Text: w, Time: cursor})
-				elapsedChars += len(w)
-				cursor = rl.start + (int64(float64(duration) * float64(elapsedChars) / float64(totalChars)))
+			words = append(words, Word{Text: wordList[0], Time: rl.start})
+
+			// Остальные слова распределяем пропорционально длине символов
+			// внутри speakDuration, начиная от startTime.
+			if len(wordList) > 1 {
+				elapsedChars := len(wordList[0])
+				for _, w := range wordList[1:] {
+					elapsedChars += len(w)
+					t := rl.start + int64(float64(speakDuration)*float64(elapsedChars)/float64(totalChars))
+					words = append(words, Word{Text: w, Time: t})
+				}
 			}
 		}
 
 		if len(words) > 0 {
-			lines = append(lines, Line{
-				Start: rl.start,
-				Words: words,
-				Text:  rl.text,
-			})
+			lines = append(lines, Line{Start: rl.start, Words: words, Text: rl.text})
 		}
 	}
 

@@ -11,6 +11,7 @@ type Config struct {
 	Terminal   string `toml:"terminal"`
 	FontFamily string `toml:"font_family"`
 	FontSize   int    `toml:"font_size"`
+	OffsetMs   int64  `toml:"offset_ms"`
 }
 
 func defaultConfig() Config {
@@ -18,6 +19,7 @@ func defaultConfig() Config {
 		Terminal:   "kitty",
 		FontFamily: "JetBrainsMono Nerd Font",
 		FontSize:   32,
+		OffsetMs:   0,
 	}
 }
 
@@ -43,6 +45,9 @@ func loadOrCreateConfig() (Config, error) {
 		return cfg, nil
 	}
 
-	_, err := toml.DecodeFile(path, &cfg)
-	return cfg, err
+	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+		return cfg, err
+	}
+	// offset_ms = 0 — валидное значение (нет смещения), ничего не подменяем.
+	return cfg, nil
 }
